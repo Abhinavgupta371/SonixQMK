@@ -27,6 +27,70 @@
 #endif
 
 uint8_t packet[32];
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+#if !defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE) || !defined(RGB_MATRIX_ENABLE)
+#    error "Atomic streaming requires SignalRGB hardware ownership support"
+#endif
+static uint8_t srgb_next_led;
+#endif
+
+
+#if defined(RGB_MATRIX_ENABLE) && defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE)
+/* The host may remain connected while the keyboard temporarily owns lighting.
+ * Do not persist the streaming mode in EEPROM.
+ */
+static bool srgb_session;
+static bool srgb_hardware_override;
+static bool srgb_owned;
+static bool srgb_saved_enabled;
+static uint8_t srgb_saved_mode;
+
+bool signalrgb_host_active(void) {
+    return srgb_owned;
+}
+
+static void srgb_take_control(void) {
+    if (srgb_owned) return;
+
+    srgb_saved_enabled = rgb_matrix_is_enabled();
+    rgb_matrix_enable_noeeprom();
+    srgb_saved_mode = rgb_matrix_get_mode();
+    /* Guard against a stale streaming mode left by an earlier firmware. */
+    if (!srgb_saved_mode || srgb_saved_mode == RGB_MATRIX_SIGNALRGB) {
+        srgb_saved_mode = RGB_MATRIX_SOLID_COLOR;
+    }
+    rgb_matrix_mode_noeeprom(RGB_MATRIX_SIGNALRGB);
+    srgb_owned = true;
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+    srgb_next_led = 0;
+    signalrgb_driver_frame_mode(true);
+#endif
+}
+
+static void srgb_restore_hardware(void) {
+    if (!srgb_owned) return;
+    srgb_owned = false;
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+    srgb_next_led = 0;
+    signalrgb_driver_frame_mode(false);
+#endif
+    rgb_matrix_enable_noeeprom();
+    rgb_matrix_mode_noeeprom(srgb_saved_mode);
+    if (!srgb_saved_enabled) rgb_matrix_disable_noeeprom();
+}
+
+void signalrgb_toggle_hardware_override(void) {
+    /* Without a host session, a long press must not enter a blank USB mode. */
+    if (!srgb_session) return;
+    srgb_hardware_override = !srgb_hardware_override;
+    if (srgb_hardware_override) {
+        srgb_restore_hardware();
+    } else {
+        srgb_take_control();
+    }
+}
+#endif /* RGB_MATRIX_ENABLE */
+
 
 void get_qmk_version(void) //Grab the QMK Version the board's firmware is built off of
 {
@@ -60,6 +124,10 @@ void get_unique_identifier(void) //Grab the unique identifier for each specific 
 
 void led_streaming(uint8_t *data) //Stream data from HID Packets to Keyboard.
 {
+#if defined(RGB_MATRIX_ENABLE) && defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE)
+    if (!srgb_owned) return;
+#endif
+
     uint8_t index = data[1];
     uint8_t numberofleds = data[2]; 
     #if defined(RGBLIGHT_ENABLE)
@@ -79,6 +147,24 @@ void led_streaming(uint8_t *data) //Stream data from HID Packets to Keyboard.
         return; 
     } 
     
+
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+    /* Accept only an ordered, complete frame beginning at LED zero.
+     * Ignore later packets if the starting packet was missed or declined.
+     */
+    if (!numberofleds) {
+        srgb_next_led = 0;
+        return;
+    }
+    if (index == 0) {
+        srgb_next_led = 0;
+        if (!signalrgb_driver_begin_frame()) return;
+    } else if (!srgb_next_led || index != srgb_next_led) {
+        srgb_next_led = 0;
+        return;
+    }
+#endif
+
     for (uint8_t i = 0; i < numberofleds; i++)
     {
       uint8_t offset = (i * 3) + 3;
@@ -129,22 +215,37 @@ void led_streaming(uint8_t *data) //Stream data from HID Packets to Keyboard.
       #endif
         }
      }
+
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+    srgb_next_led = index + numberofleds;
+    if (srgb_next_led == RGB_MATRIX_LED_COUNT) {
+        srgb_next_led = 0;
+        signalrgb_driver_end_frame();
+    }
+#endif
 }
 
 void signalrgb_mode_enable(void)
 {
-    #if defined(RGB_MATRIX_ENABLE)
+#if defined(RGB_MATRIX_ENABLE) && defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE)
+    srgb_session = true;
+    if (!srgb_hardware_override) srgb_take_control();
+#elif defined(RGB_MATRIX_ENABLE)
     rgb_matrix_mode_noeeprom(RGB_MATRIX_SIGNALRGB); //Set RGB Matrix to SignalRGB Compatible Mode
-    #endif
+#endif
 }
 
 void signalrgb_mode_disable(void)
 {
-    #if defined(RGBLIGHT_ENABLE)
+#if defined(RGB_MATRIX_ENABLE) && defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE)
+    srgb_session = false;
+    srgb_hardware_override = false;
+    srgb_restore_hardware();
+#elif defined(RGBLIGHT_ENABLE)
     rgblight_reload_from_eeprom();
-    #elif defined(RGB_MATRIX_ENABLE)
+#elif defined(RGB_MATRIX_ENABLE)
     rgb_matrix_reload_from_eeprom(); //Reloading last effect from eeprom
-    #endif
+#endif
 }
 
 void get_total_leds(void)//Grab total number of leds that a board has.

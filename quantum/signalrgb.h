@@ -80,3 +80,18 @@ gmmk/gmmk3/p75/iso:via                  0 0 14
 gmmk/gmmk3/p100/ansi:via                0 0 15
 gmmk/gmmk3/p100/iso:via                 0 0 16
 */
+
+/* Optional local/host RGB ownership API. */
+#if defined(RGB_MATRIX_ENABLE) && defined(SIGNALRGB_HARDWARE_OVERRIDE_ENABLE)
+#    include <stdbool.h>
+bool signalrgb_host_active(void);
+void signalrgb_toggle_hardware_override(void);
+#endif
+
+/* Optional driver hooks: collect a complete host frame before publishing it. */
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+#    include <stdbool.h>
+void signalrgb_driver_frame_mode(bool enabled);
+bool signalrgb_driver_begin_frame(void);
+void signalrgb_driver_end_frame(void);
+#endif

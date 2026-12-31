@@ -102,6 +102,59 @@ static const pin_t    led_col_pins[SN32F2XX_RGB_MATRIX_COLS]    = SN32F2XX_RGB_M
 static RGB            led_state[SN32F2XX_LED_COUNT];     // led state buffer
 static RGB            led_state_buf[SN32F2XX_LED_COUNT]; // led state buffer
 bool                  led_state_buf_update_required = false;
+
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+#include "signalrgb.h"
+#if !defined(SN32F2XX_RGB_BLANKED_COL2ROW)
+#    error "Atomic frames require the blanked COL2ROW scan on SN32F2XX"
+#endif
+/* The existing led_state_buf is the USB staging buffer. led_state is the
+ * displayed frame. State transitions are byte-sized on Cortex-M0.
+ * Raw HID is handled in the QMK thread; the PWM ISR only copies READY frames.
+ */
+enum {
+    SRGB_FRAME_NATIVE = 0,
+    SRGB_FRAME_COLLECTING,
+    SRGB_FRAME_READY
+};
+static volatile uint8_t srgb_frame_state = SRGB_FRAME_NATIVE;
+
+void signalrgb_driver_frame_mode(bool enabled) {
+    /* Invalidate any pending frame before touching the staging buffer. */
+    srgb_frame_state = SRGB_FRAME_COLLECTING;
+    __asm__ volatile("" ::: "memory");
+    memcpy(led_state_buf, led_state, sizeof led_state);
+    led_state_buf_update_required = false;
+    __asm__ volatile("" ::: "memory");
+    if (!enabled) srgb_frame_state = SRGB_FRAME_NATIVE;
+}
+
+bool signalrgb_driver_begin_frame(void) {
+    /* Never overwrite a completed frame before the ISR publishes it.
+     * If a new frame arrives too early, skip that whole frame.
+     */
+    if (srgb_frame_state != SRGB_FRAME_COLLECTING) return false;
+    __asm__ volatile("" ::: "memory");
+    return true;
+}
+
+void signalrgb_driver_end_frame(void) {
+    __asm__ volatile("" ::: "memory");
+    if (srgb_frame_state == SRGB_FRAME_COLLECTING) {
+        srgb_frame_state = SRGB_FRAME_READY;
+    }
+}
+
+static void srgb_publish_at_boundary(void) {
+    if (srgb_frame_state != SRGB_FRAME_READY) return;
+    __asm__ volatile("" ::: "memory");
+    memcpy(led_state, led_state_buf, sizeof led_state);
+    led_state_buf_update_required = false;
+    __asm__ volatile("" ::: "memory");
+    srgb_frame_state = SRGB_FRAME_COLLECTING;
+}
+#endif /* SignalRGB atomic frames */
+
 #ifdef UNDERGLOW_RBG // handle underglow with flipped B,G channels
 static const uint8_t underglow_leds[UNDERGLOW_LEDS] = UNDERGLOW_IDX;
 #endif
@@ -324,7 +377,7 @@ static void shared_matrix_scan_keys(matrix_row_t current_matrix[], uint8_t curre
 
 #        endif // DIODE_DIRECTION == SN32F2XX_PWM_DIRECTION
 #    elif (DIODE_DIRECTION == ROW2COL)
-#        if (SN32F2XX_PWM_DIRECTION == DIODE_DIRECTION)
+#        if (SN32F2XX_PWM_DIRECTION == DIODE_DIRECTION) || defined(SN32F2XX_RGB_BLANKED_COL2ROW)
             matrix_read_rows_on_col(current_matrix, current_key, row_shifter);
 #        else
             // For each col...
@@ -346,7 +399,13 @@ static void shared_matrix_rgb_disable_output(void) {
     // Disable PWM outputs on column pins
     for (uint8_t y = 0; y < SN32F2XX_RGB_MATRIX_COLS; y++) {
 #    if (SN32F2XX_PWM_CONTROL == HARDWARE_PWM)
+#        if defined(SN32F2XX_RGB_BLANKED_COL2ROW)
+        chSysLockFromISR();
+        pwmDisableChannelI(&PWMD1, chan_col_order[y]);
+        chSysUnlockFromISR();
+#        else
         pwmDisableChannel(&PWMD1, chan_col_order[y]);
+#        endif
 #    elif (SN32F2XX_PWM_CONTROL == SOFTWARE_PWM)
         gpio_set_pin_input(led_col_pins[y]);
 #    endif // SN32F2XX_PWM_CONTROL
@@ -361,6 +420,53 @@ static void shared_matrix_rgb_disable_output(void) {
     }
 }
 
+#if defined(SN32F2XX_RGB_BLANKED_COL2ROW)
+/* One RGB row/color gate, with independently PWM-controlled columns.
+ * Keep a separate key-column counter: key scan is still ROW2COL.
+ * Existing RGB row pin order is R, B, G.
+ */
+static bool update_pwm_channels(PWMDriver *pwmp) {
+    /* Blank the old gate before disabling/reprogramming column outputs. */
+    gpio_write_pin_low(led_row_pins[current_row]);
+    shared_matrix_rgb_disable_output();
+
+    /* With the PWM outputs disabled, keep shared columns unselected (high).
+     * This also makes zero-duty columns truly off rather than enabling PWM=0.
+     */
+    for (uint8_t col = 0; col < SN32F2XX_RGB_MATRIX_COLS; col++) {
+        gpio_write_pin_high(led_col_pins[col]);
+        gpio_set_pin_output_push_pull(led_col_pins[col]);
+    }
+
+#if defined(SHARED_MATRIX)
+    uint8_t last_key_col = current_key_row;
+    current_key_row = (current_key_row + 1) % MATRIX_COLS;
+    row_shifter = (matrix_row_t)MATRIX_ROW_SHIFTER << current_key_row;
+    shared_matrix_scan_keys(shared_matrix, current_key_row, last_key_col);
+#endif
+
+    current_row = (current_row + 1) % SN32F2XX_RGB_MATRIX_ROWS_HW;
+    const uint8_t led_row = current_row / SN32F2XX_RGB_MATRIX_ROW_CHANNELS;
+    const uint8_t phase = current_row % SN32F2XX_RGB_MATRIX_ROW_CHANNELS;
+    bool active = false;
+
+    chSysLockFromISR();
+    for (uint8_t col = 0; col < SN32F2XX_RGB_MATRIX_COLS; col++) {
+        uint8_t index = g_led_config.matrix_co[led_row][col];
+        if (index >= SN32F2XX_LED_COUNT) continue;
+        RGB color = led_state[index];
+        uint8_t duty = (phase == 0) ? color.r : (phase == 1) ? color.b : color.g;
+        if (duty > periodticks) duty = periodticks;
+        if (duty) {
+            pwmEnableChannelI(pwmp, chan_col_order[col], duty);
+            active = true;
+        }
+    }
+    chSysUnlockFromISR();
+
+    return active;
+}
+#else
 static void update_pwm_channels(PWMDriver *pwmp) {
     // Advance to the next LED RGB channels
     current_row++;
@@ -432,6 +538,7 @@ static void update_pwm_channels(PWMDriver *pwmp) {
 #    endif
     }
 }
+#endif /* SN32F2XX_RGB_BLANKED_COL2ROW */
 #elif (SN32F2XX_PWM_DIRECTION == ROW2COL)
 
 static void shared_matrix_rgb_disable_output(void) {
@@ -563,6 +670,29 @@ static void rgb_callback(PWMDriver *pwmp) {
         }
     }
 #endif
+#if defined(SN32F2XX_RGB_BLANKED_COL2ROW)
+    gpio_write_pin_low(led_row_pins[current_row]);
+    SN32_CT_PWM_SET(pwmp, config.TMRCTRL, CT16_CEN_DIS);
+    bool active = false;
+    if (EFLD1.state != FLASH_PGM) {
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+        /* Old row is blank and timer stopped. The next update advances to
+         * RGB row/color slot zero, so all slots use the same frame.
+         */
+        if (current_row == SN32F2XX_RGB_MATRIX_ROWS_HW - 1) {
+            srgb_publish_at_boundary();
+        }
+#endif
+        active = update_pwm_channels(pwmp);
+    }
+    SN32_CT_PWM_SET(pwmp, config.TMRCTRL, mskCT16_CRST);
+    while (SN32_CT_PWM_GET(pwmp, config.TMRCTRL) & mskCT16_CRST) {}
+    chSysLockFromISR();
+    pwmEnablePeriodicNotificationI(pwmp);
+    if (active) gpio_write_pin_high(led_row_pins[current_row]);
+    SN32_CT_PWM_OR(pwmp, config.TMRCTRL, mskCT16_CEN_EN);
+    chSysUnlockFromISR();
+#else
     // Scan the rgb and key matrix
     if (EFLD1.state != FLASH_PGM) update_pwm_channels(pwmp);
     chSysLockFromISR();
@@ -571,6 +701,7 @@ static void rgb_callback(PWMDriver *pwmp) {
     // Enable the interrupt
     pwmEnablePeriodicNotificationI(pwmp);
     chSysUnlockFromISR();
+#endif
 }
 
 void sn32f2xx_init(void) {
@@ -595,6 +726,10 @@ void sn32f2xx_init(void) {
 }
 
 void sn32f2xx_flush(void) {
+#if defined(SIGNALRGB_ATOMIC_FRAME_ENABLE) && defined(SIGNALRGB_SUPPORT_ENABLE)
+    /* While USB owns the LEDs, only the row-boundary ISR may publish. */
+    if (srgb_frame_state != SRGB_FRAME_NATIVE) return;
+#endif
     if (led_state_buf_update_required) {
         memcpy(led_state, led_state_buf, sizeof(RGB) * SN32F2XX_LED_COUNT);
         led_state_buf_update_required = false;
