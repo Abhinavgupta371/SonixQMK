@@ -675,7 +675,7 @@ wear_leveling_status_t wear_leveling_erase(void) {
 /**
  * Writes logical data into the backing store. Skips writes if there are no changes to values.
  */
-wear_leveling_status_t wear_leveling_write(const uint32_t address, const void *value, size_t length) {
+wear_leveling_status_t wear_leveling_write(uint32_t address, const void *value, size_t length) {
     wl_assert(address + length <= (WEAR_LEVELING_LOGICAL_SIZE));
     if (address + length > (WEAR_LEVELING_LOGICAL_SIZE)) {
         return WEAR_LEVELING_FAILED;
@@ -688,6 +688,18 @@ wear_leveling_status_t wear_leveling_write(const uint32_t address, const void *v
     if (memcmp(value, &wear_leveling.cache[address], length) == 0) {
         return true;
     }
+
+    /* Skip unchanged leading and trailing bytes. */
+    const uint8_t *bytes = (const uint8_t *)value;
+    while (length && bytes[0] == wear_leveling.cache[address]) {
+        ++address;
+        ++bytes;
+        --length;
+    }
+    while (length && bytes[length - 1] == wear_leveling.cache[address + length - 1]) {
+        --length;
+    }
+    value = bytes;
 
     // Update the cache before writing to the backing store -- if we hit the end of the backing store during writes to the log then we'll force a consolidation in-line
     memcpy(&wear_leveling.cache[address], value, length);
